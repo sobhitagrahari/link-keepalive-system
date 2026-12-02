@@ -13,8 +13,10 @@ const FILE_PATH = process.env.LINKS_FILE_PATH || 'data/links.json';
 
 let isRunning = true;
 let timer = null;
+let linksList = []; // [{ id, title, url }]
 let clickCounts = {}; // { [url]: number }
-let lastResults = []; // [{ title, url, clicks, status, headers, body }]
+let detailsMap = {}; // { [url]: { status, headers, body, lastClickAt } }
+let liveStatus = 'Fetching links...';
 
 const ghApi = axios.create({
   baseURL: 'https://api.github.com',
@@ -24,26 +26,41 @@ const ghApi = axios.create({
   }
 });
 
-async function getLinks() {
+async function fetchLinksFromGitHub() {
   const res = await ghApi.get(
     `/repos/${GH_OWNER}/${GH_REPO}/contents/${FILE_PATH}?ref=${GH_BRANCH}`
   );
   const text = Buffer.from(res.data.content, 'base64').toString('utf8');
   const parsed = JSON.parse(text);
-  return Array.isArray(parsed) ? parsed.filter((x) => x && x.url) : [];
+  const clean = Array.isArray(parsed)
+    ? parsed
+        .filter((x) => x && typeof x.url === 'string' && x.url.trim())
+        .map((x, i) => ({
+          id: x.id || String(i + 1),
+          title: (x.title || `Link ${i + 1}`).trim(),
+          url: x.url.trim()
+        }))
+    : [];
+
+  linksList = clean;
+  for (const item of linksList) {
+    if (typeof clickCounts[item.url] !== 'number') {
+      clickCounts[item.url] = 0;
+    }
+  }
+  return linksList;
 }
 
 function randomGapMs() {
-  return Math.floor(Math.random() * (40000 - 30000 + 1)) + 30000; // 30-40s
+  return Math.floor(Math.random() * (35000 - 30000 + 1)) + 30000; // 30-35 seconds
 }
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function hitOneLink(item) {
-  const url = item.url.trim();
-  const title = item.title || url;
+async function hitLink(item) {
+  const url = item.url;
   clickCounts[url] = (clickCounts[url] || 0) + 1;
 
   try {
@@ -56,77 +73,120 @@ async function hitOneLink(item) {
     const bodyStr =
       typeof res.data === 'object' ? JSON.stringify(res.data, null, 2) : String(res.data ?? '');
 
-    return {
-      title,
-      url,
-      clicks: clickCounts[url],
+    detailsMap[url] = {
       status: res.status,
       headers: res.headers,
-      body: bodyStr
+      body: bodyStr,
+      lastClickAt: new Date().toISOString()
     };
   } catch (err) {
-    return {
-      title,
-      url,
-      clicks: clickCounts[url],
+    detailsMap[url] = {
       status: err.code || 'ERROR',
       headers: {},
-      body: err.message || 'Request failed'
+      body: err.message || 'Request failed',
+      lastClickAt: new Date().toISOString()
     };
   }
 }
 
-async function runLoop() {
-  if (!isRunning) return;
+async function loopRunner() {
+  if (!isRunning) {
+    liveStatus = 'Stopped';
+    return;
+  }
 
   try {
-    const links = await getLinks();
-    const currentBatch = [];
+    liveStatus = 'Fetching links from GitHub...';
+    const currentLinks = await fetchLinksFromGitHub();
 
-    for (let i = 0; i < links.length; i++) {
-      if (!isRunning) break;
-      const result = await hitOneLink(links[i]);
-      currentBatch.push(result);
-      lastResults = [...currentBatch];
+    if (!currentLinks.length) {
+      liveStatus = 'No links found. Retrying in 30s...';
+      if (isRunning) timer = setTimeout(loopRunner, 30000);
+      return;
+    }
 
-      if (i < links.length - 1 && isRunning) {
-        await sleep(randomGapMs());
+    for (let i = 0; i < currentLinks.length; i++) {
+      if (!isRunning) {
+        liveStatus = 'Stopped';
+        return;
       }
+
+      const item = currentLinks[i];
+      liveStatus = `Clicking (${i + 1}/${currentLinks.length}): ${item.title}`;
+      await hitLink(item);
+
+      if (i < currentLinks.length - 1 && isRunning) {
+        const gapSec = Math.round(randomGapMs() / 1000);
+        for (let sec = gapSec; sec > 0; sec--) {
+          if (!isRunning) {
+            liveStatus = 'Stopped';
+            return;
+          }
+          liveStatus = `Next link in ${sec}s...`;
+          await sleep(1000);
+        }
+      }
+    }
+
+    if (isRunning) {
+      liveStatus = 'Cycle complete. Restarting loop...';
+      timer = setTimeout(loopRunner, 2000);
     }
   } catch (err) {
     console.error('Loop error:', err.message);
-  }
-
-  if (isRunning) {
-    timer = setTimeout(runLoop, 5000);
+    liveStatus = `Error: ${err.message}. Retrying in 30s...`;
+    if (isRunning) timer = setTimeout(loopRunner, 30000);
   }
 }
 
-function startBotLoop() {
-  if (isRunning && timer) return;
-  isRunning = true;
+function startLoop() {
   clearTimeout(timer);
-  runLoop();
+  isRunning = true;
+  liveStatus = 'Starting...';
+  loopRunner();
 }
 
-function stopBotLoop() {
+function stopLoop() {
   isRunning = false;
   clearTimeout(timer);
   timer = null;
+  liveStatus = 'Stopped';
 }
 
-app.get('/api/data', (req, res) => {
-  const totalClicks = Object.values(clickCounts).reduce((a, b) => a + b, 0);
-  res.json({ isRunning, totalClicks, results: lastResults });
+app.get('/api/state', async (req, res) => {
+  try {
+    if (!linksList.length) {
+      await fetchLinksFromGitHub();
+    }
+
+    const items = linksList.map((item) => ({
+      id: item.id,
+      title: item.title,
+      url: item.url,
+      clicks: clickCounts[item.url] || 0,
+      detail: detailsMap[item.url] || null
+    }));
+
+    const totalClicks = items.reduce((sum, x) => sum + x.clicks, 0);
+
+    res.json({
+      isRunning,
+      liveStatus,
+      totalClicks,
+      items
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.post('/api/start', (req, res) => {
-  startBotLoop();
+  startLoop();
   res.json({ isRunning: true });
 });
 
 app.post('/api/stop', (req, res) => {
-  stopBotLoop();
+  stopLoop();
   res.json({ isRunning: false });
 });
 
@@ -135,91 +195,132 @@ app.get('/', (req, res) => {
 <html>
 <head>
   <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Link Looper</title>
   <style>
-    body { font-family: Arial, sans-serif; max-width: 900px; margin: 24px auto; padding: 0 16px; background: #111; color: #eee; }
-    button { padding: 8px 14px; margin-right: 8px; cursor: pointer; border: none; border-radius: 4px; font-weight: bold; }
-    .start { background: #16a34a; color: #fff; }
-    .stop { background: #dc2626; color: #fff; }
-    .item { background: #1d1d1d; padding: 10px 12px; margin: 8px 0; border-radius: 5px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
-    .link { color: #38bdf8; cursor: pointer; text-decoration: underline; font-weight: bold; word-break: break-all; }
-    .count-box { background: #2563eb; color: #fff; padding: 4px 10px; border-radius: 999px; font-weight: bold; font-size: 13px; white-space: nowrap; }
-    pre { background: #000; padding: 12px; border-radius: 5px; overflow: auto; max-height: 420px; white-space: pre-wrap; word-break: break-word; }
+    body { font-family: Arial, sans-serif; max-width: 900px; margin: 24px auto; padding: 0 16px; background: #111; color: #f3f4f6; }
+    .top-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 16px; }
+    button { padding: 8px 14px; border: none; border-radius: 5px; cursor: pointer; font-weight: bold; }
+    .start-btn { background: #16a34a; color: #fff; }
+    .stop-btn { background: #dc2626; color: #fff; }
+    .status-line { font-size: 13px; color: #93c5fd; margin-bottom: 14px; }
+    .row-card { background: #1c1f26; border: 1px solid #2d333b; border-radius: 6px; margin-bottom: 10px; overflow: hidden; }
+    .row-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 14px; gap: 10px; }
+    .name-group { display: flex; align-items: center; gap: 8px; }
+    .link-title { font-weight: bold; font-size: 15px; color: #fff; }
+    .dd-btn { background: #2b313c; color: #e5e7eb; padding: 4px 10px; border-radius: 4px; font-size: 12px; }
+    .count-badge { background: #2563eb; color: #fff; padding: 4px 10px; border-radius: 999px; font-size: 13px; font-weight: bold; white-space: nowrap; }
+    .dd-body { display: none; padding: 12px 14px; background: #12151b; border-top: 1px solid #2d333b; font-size: 13px; }
+    .dd-body.open { display: block; }
+    .url-box { color: #38bdf8; word-break: break-all; margin-bottom: 8px; }
+    pre { background: #07090d; padding: 10px; border-radius: 5px; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word; color: #d1d5db; }
   </style>
 </head>
 <body>
-  <h2>Bot 2 Looper</h2>
-  <div>
-    <button class="start" onclick="startLoop()">Start</button>
-    <button class="stop" onclick="stopLoop()">Stop</button>
-    <span id="state"></span>
-    <span id="grandTotal" style="margin-left: 12px; font-weight: bold; color: #4ade80;"></span>
+  <h2>Links Loop Runner</h2>
+
+  <div class="top-bar">
+    <button class="start-btn" onclick="startLoop()">Start</button>
+    <button class="stop-btn" onclick="stopLoop()">Stop</button>
+    <span id="stateLabel" style="font-weight: bold;"></span>
+    <span id="totalLabel" style="color: #4ade80; font-weight: bold;"></span>
   </div>
 
-  <h3>Links</h3>
-  <div id="list"></div>
-
-  <h3>Full Response</h3>
-  <pre id="responseBox">Kisi link par click karein...</pre>
+  <div id="liveStatus" class="status-line">Loading...</div>
+  <div id="linksContainer"></div>
 
   <script>
-    let items = [];
+    const openSet = new Set();
 
-    async function loadData() {
-      const r = await fetch('/api/data');
-      const d = await r.json();
-      items = d.results || [];
-      document.getElementById('state').innerText = 'Status: ' + (d.isRunning ? 'RUNNING' : 'STOPPED');
-      document.getElementById('grandTotal').innerText = 'Total Clicks: ' + (d.totalClicks || 0);
+    function toggleDropdown(id) {
+      if (openSet.has(id)) openSet.delete(id);
+      else openSet.add(id);
+      render();
+    }
 
-      const list = document.getElementById('list');
-      list.innerHTML = '';
-      items.forEach((x, idx) => {
-        const div = document.createElement('div');
-        div.className = 'item';
-        div.innerHTML =
-          '<div><span class="link" onclick="showRes(' + idx + ')">' + esc(x.url) + '</span> <span style="color:#aaa; font-size:13px;">(Status: ' + esc(String(x.status)) + ')</span></div>' +
-          '<span class="count-box">Total Clicks: ' + x.clicks + '</span>';
-        list.appendChild(div);
+    let latestState = { isRunning: false, liveStatus: '', totalClicks: 0, items: [] };
+
+    function render() {
+      const d = latestState;
+      document.getElementById('stateLabel').innerText = 'Loop: ' + (d.isRunning ? 'RUNNING' : 'STOPPED');
+      document.getElementById('totalLabel').innerText = 'Total Clicks: ' + (d.totalClicks || 0);
+      document.getElementById('liveStatus').innerText = d.liveStatus || '';
+
+      const container = document.getElementById('linksContainer');
+      const items = d.items || [];
+
+      if (!items.length) {
+        container.innerHTML = '<div style="color:#9ca3af;">Koi link nahi mila.</div>';
+        return;
+      }
+
+      container.innerHTML = '';
+      items.forEach((item) => {
+        const isOpen = openSet.has(item.id);
+        const card = document.createElement('div');
+        card.className = 'row-card';
+
+        const detailText = item.detail
+          ? 'Status: ' + item.detail.status + ' | Last Click: ' + item.detail.lastClickAt + '\\n\\nResponse:\\n' + (item.detail.body || '(empty)')
+          : 'Abhi tak click nahi hua hai.';
+
+        card.innerHTML =
+          '<div class="row-head">' +
+            '<div class="name-group">' +
+              '<span class="link-title">' + esc(item.title) + '</span>' +
+              '<button class="dd-btn" onclick="toggleDropdown(\\'' + esc(item.id) + '\\')">' + (isOpen ? '▲ Hide Link' : '▼ Link') + '</button>' +
+            '</div>' +
+            '<span class="count-badge">Clicks: ' + item.clicks + '</span>' +
+          '</div>' +
+          '<div class="dd-body ' + (isOpen ? 'open' : '') + '">' +
+            '<div class="url-box">URL: <a href="' + esc(item.url) + '" target="_blank" style="color:#38bdf8;">' + esc(item.url) + '</a></div>' +
+            '<pre>' + esc(detailText) + '</pre>' +
+          '</div>';
+
+        container.appendChild(card);
       });
     }
 
-    function showRes(idx) {
-      const item = items[idx];
-      if (!item) return;
-      document.getElementById('responseBox').innerText = JSON.stringify({
-        title: item.title,
-        url: item.url,
-        totalClicks: item.clicks,
-        status: item.status,
-        headers: item.headers,
-        body: item.body
-      }, null, 2);
+    async function syncState() {
+      const r = await fetch('/api/state');
+      latestState = await r.json();
+      render();
     }
 
     async function startLoop() {
       await fetch('/api/start', { method: 'POST' });
-      loadData();
+      syncState();
     }
 
     async function stopLoop() {
       await fetch('/api/stop', { method: 'POST' });
-      loadData();
+      syncState();
     }
 
     function esc(s) {
-      return String(s).replace(/&/g, '&').replace(/</g, '<').replace(/>/g, '>');
+      return String(s ?? '')
+        .replace(/&/g, '&')
+        .replace(/</g, '<')
+        .replace(/>/g, '>')
+        .replace(/"/g, '"')
+        .replace(/'/g, ''');
     }
 
-    loadData();
-    setInterval(loadData, 2000);
+    syncState();
+    setInterval(syncState, 1500);
   </script>
 </body>
 </html>`);
 });
 
 const PORT = process.env.PORT || 3001;
-app.listen(PORT, () => {
+app.listen(PORT, async () => {
   console.log(`Server running on ${PORT}`);
-  runLoop();
+  try {
+    await fetchLinksFromGitHub();
+    liveStatus = 'Links fetched. Starting loop...';
+  } catch (e) {
+    liveStatus = 'Initial fetch error: ' + e.message;
+  }
+  if (isRunning) loopRunner();
 });
