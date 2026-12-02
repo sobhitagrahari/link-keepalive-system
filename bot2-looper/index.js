@@ -13,55 +13,38 @@ const LINKS_FILE_PATH = process.env.LINKS_FILE_PATH || 'data/links.json';
 const COUNTS_FILE_PATH = process.env.COUNTS_FILE_PATH || 'data/click-counts.json';
 const INTERVAL_MS = Number(process.env.LOOP_INTERVAL_MS || 10 * 60 * 1000);
 
+// 30-40 seconds gap between link clicks
+const MIN_GAP_MS = Number(process.env.MIN_GAP_MS || 30 * 1000);
+const MAX_GAP_MS = Number(process.env.MAX_GAP_MS || 40 * 1000);
+
 let autoLoopEnabled = true;
 let isCycleRunning = false;
 let timerId = null;
 let lastReport = null;
+let liveProgress = {
+  currentIndex: 0,
+  totalLinks: 0,
+  currentUrl: null,
+  gapRemainingSec: 0,
+  statusText: 'Idle'
+};
 
-// In-memory cache of counts keyed by normalized URL
 let clickCountsMap = {};
 let countsFileSha = null;
 
 const ghApi = axios.create({
   baseURL: 'https://api.github.com',
   headers: {
-    Authorization: `Bearer ${GH_TOKEN}`,
-    Accept: 'application/vnd.github+json'
+    Authorization: `Bearer ${GH_TOKEN}`, Accept: 'application/vnd.github+json' } });  function normalizeUrl(url) { return String(url \vert{}\vert{} '').trim(); }  function getRandomGapMs() { const min = Math.max(1000, MIN_GAP_MS); const max = Math.max(min, MAX_GAP_MS); return Math.floor(Math.random() * (max - min + 1)) + min; }  async function sleepWithCountdown(totalMs) { const endTime = Date.now() + totalMs; while (Date.now() < endTime) { const remMs = Math.max(0, endTime - Date.now()); liveProgress.gapRemainingSec = Math.ceil(remMs / 1000); liveProgress.statusText = `Waiting ${liveProgress.gapRemainingSec}s before next link...`;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(1000, remMs)));
   }
-});
-
-function normalizeUrl(url) {
-  return String(url || '').trim();
+  liveProgress.gapRemainingSec = 0;
 }
 
 async function readJsonFromGitHub(filePath, fallbackValue) {
   try {
     const res = await ghApi.get(
-      `/repos/${GH_OWNER}/${GH_REPO}/contents/${filePath}?ref=${GH_BRANCH}`
-    );
-    const decoded = Buffer.from(res.data.content, 'base64').toString('utf8');
-    return {
-      data: JSON.parse(decoded),
-      sha: res.data.sha
-    };
-  } catch (err) {
-    if (err.response && err.response.status === 404) {
-      return { data: fallbackValue, sha: null };
-    }
-    throw err;
-  }
-}
-
-async function writeJsonToGitHub(filePath, data, sha, message) {
-  const encoded = Buffer.from(JSON.stringify(data, null, 2)).toString('utf8');
-  const payload = {
-    message,
-    content: encoded,
-    branch: GH_BRANCH
-  };
-  if (sha) payload.sha = sha;
-
-  const res = await ghApi.put(`/repos/${GH_OWNER}/${GH_REPO}/contents/${filePath}`, payload);
+      `/repos/${GH_OWNER}/${GH_REPO}/contents/${filePath}?ref=${GH_BRANCH}` ); const decoded = Buffer.from(res.data.content, 'base64').toString('utf8'); return { data: JSON.parse(decoded), sha: res.data.sha }; } catch (err) { if (err.response && err.response.status === 404) { return { data: fallbackValue, sha: null }; } throw err; } }  async function writeJsonToGitHub(filePath, data, sha, message) { const encoded = Buffer.from(JSON.stringify(data, null, 2)).toString('utf8'); const payload = { message, content: encoded, branch: GH_BRANCH }; if (sha) payload.sha = sha;  const res = await ghApi.put(`/repos/${GH_OWNER}/${GH_REPO}/contents/${filePath}`, payload);
   return res.data?.content?.sha || sha;
 }
 
@@ -84,7 +67,6 @@ async function loadCountsFromGitHub() {
 async function saveCountsToGitHub(reason = 'Update click counts') {
   if (!GH_TOKEN || !GH_OWNER || !GH_REPO) return;
   try {
-    // Latest SHA sync if needed
     const latest = await readJsonFromGitHub(COUNTS_FILE_PATH, clickCountsMap);
     countsFileSha = latest.sha;
     countsFileSha = await writeJsonToGitHub(
@@ -130,8 +112,6 @@ function incrementLinkCount(item, statusCode, ok) {
   return nextCount;
 }
 
-const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
 function extractTitleFromHtml(html) {
   if (typeof html !== 'string') return '';
   const match = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
@@ -152,11 +132,11 @@ async function clickAndInspectUrl(item, shouldCount = true) {
 
   try {
     const res = await axios.get(cleanUrl, {
-      timeout: 15000,
+      timeout: 20000,
       maxRedirects: 5,
       validateStatus: () => true,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; LinkClickLooper/2.0)',
+        'User-Agent': 'Mozilla/5.0 (compatible; LinkClickLooper/2.1)',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8'
       }
     });
@@ -236,13 +216,24 @@ async function executeCycle(trigger = 'scheduled') {
     await loadCountsFromGitHub();
     const items = await loadLinksFromJson();
 
-    for (const item of items) {
+    liveProgress = {
+      currentIndex: 0,
+      totalLinks: items.length,
+      currentUrl: null,
+      gapRemainingSec: 0,
+      statusText: `Starting cycle (${items.length} links)...` };  for (let i = 0; i < items.length; i++) { const item = items[i]; liveProgress.currentIndex = i + 1; liveProgress.currentUrl = item.url; liveProgress.gapRemainingSec = 0; liveProgress.statusText = `Clicking ${i + 1}/${items.length}:${item.url}`;
+
       const detail = await clickAndInspectUrl(item, true);
       logs.push(detail);
-      await delay(2000);
+
+      // Har link ke baad agle link se pehle 30-40s gap
+      if (i < items.length - 1) {
+        const gapMs = getRandomGapMs();
+        await sleepWithCountdown(gapMs);
+      }
     }
 
-    await saveCountsToGitHub(`Click loop (${trigger}): ${logs.length} links`);
+    await saveCountsToGitHub(`Click loop (${trigger}):${logs.length} links`);
 
     const totalClicksAllLinks = Object.values(clickCountsMap).reduce(
       (sum, entry) => sum + (Number(entry?.count) || 0),
@@ -259,6 +250,14 @@ async function executeCycle(trigger = 'scheduled') {
       logs
     };
 
+    liveProgress = {
+      currentIndex: items.length,
+      totalLinks: items.length,
+      currentUrl: null,
+      gapRemainingSec: 0,
+      statusText: 'Cycle completed'
+    };
+
     return { skipped: false, report: lastReport };
   } finally {
     isCycleRunning = false;
@@ -270,7 +269,7 @@ function startScheduler() {
   autoLoopEnabled = true;
 
   timerId = setInterval(() => {
-    if (autoLoopEnabled) {
+    if (autoLoopEnabled && !isCycleRunning) {
       executeCycle('interval').catch(console.error);
     }
   }, INTERVAL_MS);
@@ -319,6 +318,11 @@ app.get('/api/state', async (req, res) => {
       autoLoopEnabled,
       isCycleRunning,
       intervalMs: INTERVAL_MS,
+      gapRangeSec: {
+        min: Math.round(MIN_GAP_MS / 1000),
+        max: Math.round(MAX_GAP_MS / 1000)
+      },
+      liveProgress,
       totalClicksAllLinks,
       items: mergedItems,
       lastReport
@@ -348,7 +352,6 @@ app.post('/api/run-once', async (req, res) => {
   }
 });
 
-// Click link to inspect live response (without adding extra accidental click unless requested)
 app.get('/api/inspect', async (req, res) => {
   const targetUrl = req.query.url;
   const title = req.query.title || 'Link';
@@ -379,6 +382,7 @@ app.get('/', (req, res) => {
     .on { background: #14532d; color: #86efac; }
     .off { background: #450a0a; color: #fca5a5; }
     .count-pill { display: inline-block; background: #1d4ed8; color: #dbeafe; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: bold; margin-left: 8px; }
+    .live-box { background: #172554; border: 1px solid #3b82f6; color: #dbeafe; padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }
     .meta { color: #94a3b8; font-size: 13px; margin-bottom: 14px; }
     .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; }
     .link-btn { background: none; border: none; padding: 0; text-align: left; color: #38bdf8; font-size: 16px; font-weight: bold; cursor: pointer; text-decoration: underline; }
@@ -390,7 +394,7 @@ app.get('/', (req, res) => {
   </style>
 </head>
 <body>
-  <h2>Bot 2: Link Clicker & Click Counter</h2>
+  <h2>Bot 2: Link Clicker & Click Counter (30-40s Gap)</h2>
 
   <div class="controls">
     <button id="startBtn" class="btn-start" onclick="startLoop()">Start Loop</button>
@@ -399,6 +403,7 @@ app.get('/', (req, res) => {
     <span id="stateBadge" class="badge">Loading...</span>
   </div>
 
+  <div id="liveBox" class="live-box">Status: Initializing...</div>
   <div id="summary" class="meta"></div>
 
   <h3>JSON Links (Click link to see full response)</h3>
@@ -420,128 +425,3 @@ app.get('/', (req, res) => {
     async function refreshState() {
       const r = await fetch('/api/state');
       const d = await r.json();
-
-      const badge = document.getElementById('stateBadge');
-      if (d.autoLoopEnabled) {
-        badge.className = 'badge on';
-        badge.innerText = d.isCycleRunning ? 'AUTO LOOP: ON (Clicking...)' : 'AUTO LOOP: ON';
-      } else {
-        badge.className = 'badge off';
-        badge.innerText = 'AUTO LOOP: STOPPED';
-      }
-
-      document.getElementById('startBtn').disabled = d.autoLoopEnabled;
-      document.getElementById('stopBtn').disabled = !d.autoLoopEnabled;
-
-      const rep = d.lastReport;
-      const sum = document.getElementById('summary');
-      const list = document.getElementById('list');
-      currentItems = d.items || [];
-
-      sum.innerText =
-        'Total Bot Clicks (All Links): ' + (d.totalClicksAllLinks || 0) +
-        ' | Interval: ' + Math.round(d.intervalMs / 1000) + 's' +
-        (rep ? ' | Last Cycle: ' + rep.endTime + ' (' + rep.activeCount + '/' + rep.total + ' OK)' : '');
-
-      if (!currentItems.length) {
-        list.innerHTML = '<div class="meta">No links found in data/links.json.</div>';
-        return;
-      }
-
-      list.innerHTML = '';
-      currentItems.forEach((item, idx) => {
-        const div = document.createElement('div');
-        div.className = 'card';
-        const statusText = item.lastStatus !== null
-          ? '<span class="' + (item.ok ? 'ok' : 'fail') + '">Status: ' + escapeHtml(String(item.lastStatus)) + '</span>'
-          : 'Status: Not clicked yet';
-
-        div.innerHTML = \`
-          <div>
-            <button class="link-btn" onclick="openDetail(\${idx})">\${escapeHtml(item.title)} — \${escapeHtml(item.url)}</button>
-            <span class="count-pill">Clicks: \${item.clickCount}</span>
-            <div class="sub">
-              \${statusText}
-              \${item.durationMs != null ? ' | Time: ' + item.durationMs + 'ms' : ''}
-              \${item.lastClickedAt ? ' | Last Click: ' + escapeHtml(item.lastClickedAt) : ''}
-            </div>
-          </div>
-        \`;
-        list.appendChild(div);
-      });
-    }
-
-    async function openDetail(idx) {
-      const item = currentItems[idx];
-      if (!item) return;
-
-      const box = document.getElementById('detailBox');
-      const meta = document.getElementById('detailMeta');
-      const body = document.getElementById('detailBody');
-
-      box.style.display = 'block';
-      meta.innerText = 'Fetching response details for: ' + item.url + '...';
-      body.innerText = '';
-
-      const r = await fetch('/api/inspect?url=' + encodeURIComponent(item.url) + '&title=' + encodeURIComponent(item.title));
-      const d = await r.json();
-
-      meta.innerHTML = \`
-        <strong>Title:</strong> \${escapeHtml(d.title)} | <strong>Bot Click Count:</strong> \${d.clickCount}<br/>
-        <strong>Requested URL:</strong> \${escapeHtml(d.url)}<br/>
-        <strong>Final URL:</strong> \${escapeHtml(d.finalUrl)}<br/>
-        <strong>HTTP Status:</strong> \${escapeHtml(String(d.status))} \${escapeHtml(d.statusText || '')} (\${d.ok ? 'OK' : 'FAIL'})<br/>
-        <strong>Response Time:</strong> \${d.durationMs} ms | <strong>Content-Type:</strong> \${escapeHtml(d.contentType)}<br/>
-        <strong>Page <title>:</strong> \${escapeHtml(d.pageTitle || 'N/A')}
-        \${d.error ? '<br/><strong style="color:#f87171;">Error:</strong> ' + escapeHtml(d.error) : ''}
-      \`;
-
-      body.innerText = d.bodyPreview || '(Empty response body)';
-      box.scrollIntoView({ behavior: 'smooth' });
-    }
-
-    function closeDetail() {
-      document.getElementById('detailBox').style.display = 'none';
-    }
-
-    async function startLoop() {
-      await fetch('/api/start', { method: 'POST' });
-      setTimeout(refreshState, 500);
-    }
-
-    function stopLoop() {
-      fetch('/api/stop', { method: 'POST' }).then(refreshState);
-    }
-
-    async function runOnce() {
-      document.getElementById('summary').innerText = 'Clicking links from JSON...';
-      await fetch('/api/run-once', { method: 'POST' });
-      refreshState();
-    }
-
-    function escapeHtml(str) {
-      return String(str || '')
-        .replace(/&/g, '&')
-        .replace(/</g, '<')
-        .replace(/>/g, '>')
-        .replace(/"/g, '"');
-    }
-
-    refreshState();
-    setInterval(refreshState, 5000);
-  </script>
-</body>
-</html>`);
-});
-
-const PORT = process.env.PORT || 3001;
-app.listen(PORT, async () => {
-  console.log(`Bot 2 running on ${PORT}`);
-  await loadCountsFromGitHub();
-  startScheduler();
-  setTimeout(() => {
-    if (autoLoopEnabled) {
-      executeCycle('startup').catch(console.error);
-    }
-  }, 12000);
-});
