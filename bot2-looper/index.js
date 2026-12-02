@@ -226,7 +226,6 @@ async function executeCycle(trigger = 'scheduled') {
       const detail = await clickAndInspectUrl(item, true);
       logs.push(detail);
 
-      // Har link ke baad agle link se pehle 30-40s gap
       if (i < items.length - 1) {
         const gapMs = getRandomGapMs();
         await sleepWithCountdown(gapMs);
@@ -423,5 +422,114 @@ app.get('/', (req, res) => {
     let currentItems = [];
 
     async function refreshState() {
-      const r = await fetch('/api/state');
+      try {
+        const r = await fetch('/api/state');
+        const d = await r.json();
+
+        if (!r.ok || d.error) {
+          document.getElementById('liveBox').innerText = 'API Error: ' + (d.error || r.status);
+          return;
+        }
+
+        const badge = document.getElementById('stateBadge');
+        if (d.autoLoopEnabled) {
+          badge.className = 'badge on';
+          badge.innerText = d.isCycleRunning ? 'AUTO LOOP: ON (Running)' : 'AUTO LOOP: ON';
+        } else {
+          badge.className = 'badge off';
+          badge.innerText = 'AUTO LOOP: STOPPED';
+        }
+
+        document.getElementById('startBtn').disabled = d.autoLoopEnabled;
+        document.getElementById('stopBtn').disabled = !d.autoLoopEnabled;
+
+        const lp = d.liveProgress || {};
+        const gapText = d.gapRangeSec ? (d.gapRangeSec.min + '-' + d.gapRangeSec.max + 's') : '30-40s';
+        document.getElementById('liveBox').innerText =
+          'Live Progress: ' + (lp.statusText || 'Idle') +
+          (lp.currentUrl ? ' | Current: ' + lp.currentUrl : '') +
+          ' | Click Gap: ' + gapText;
+
+        const rep = d.lastReport;
+        const sum = document.getElementById('summary');
+        const list = document.getElementById('list');
+        currentItems = d.items || [];
+
+        sum.innerText =
+          'Total Bot Clicks (All Links): ' + (d.totalClicksAllLinks || 0) +
+          ' | Cycle Interval: ' + Math.round(d.intervalMs / 1000) + 's' +
+          (rep ? ' | Last Cycle: ' + rep.endTime + ' (' + rep.activeCount + '/' + rep.total + ' OK)' : '');
+
+        if (!currentItems.length) {
+          list.innerHTML = '<div class="meta">No links found in data/links.json.</div>';
+          return;
+        }
+
+        list.innerHTML = '';
+        currentItems.forEach((item, idx) => {
+          const div = document.createElement('div');
+          div.className = 'card';
+          const statusText = item.lastStatus !== null
+            ? '<span class="' + (item.ok ? 'ok' : 'fail') + '">Status: ' + escapeHtml(String(item.lastStatus)) + '</span>'
+            : 'Status: Not clicked yet';
+
+          div.innerHTML =
+            '<div>' +
+              '<button class="link-btn" onclick="openDetail(' + idx + ')">' + escapeHtml(item.title) + ' — ' + escapeHtml(item.url) + '</button>' +
+              '<span class="count-pill">Clicks: ' + item.clickCount + '</span>' +
+              '<div class="sub">' +
+                statusText +
+                (item.durationMs != null ? ' | Time: ' + item.durationMs + 'ms' : '') +
+                (item.lastClickedAt ? ' | Last Click: ' + escapeHtml(item.lastClickedAt) : '') +
+              '</div>' +
+            '</div>';
+          list.appendChild(div);
+        });
+      } catch (err) {
+        document.getElementById('liveBox').innerText = 'Network Error: ' + err.message;
+      }
+    }
+
+    async function openDetail(idx) {
+      const item = currentItems[idx];
+      if (!item) return;
+
+      const box = document.getElementById('detailBox');
+      const meta = document.getElementById('detailMeta');
+      const body = document.getElementById('detailBody');
+
+      box.style.display = 'block';
+      meta.innerText = 'Fetching response details for: ' + item.url + '...';
+      body.innerText = '';
+
+      const r = await fetch('/api/inspect?url=' + encodeURIComponent(item.url) + '&title=' + encodeURIComponent(item.title));
       const d = await r.json();
+
+      meta.innerHTML =
+        '<strong>Title:</strong> ' + escapeHtml(d.title) + ' | <strong>Bot Click Count:</strong> ' + d.clickCount + '<br/>' +
+        '<strong>Requested URL:</strong> ' + escapeHtml(d.url) + '<br/>' +
+        '<strong>Final URL:</strong> ' + escapeHtml(d.finalUrl) + '<br/>' +
+        '<strong>HTTP Status:</strong> ' + escapeHtml(String(d.status)) + ' ' + escapeHtml(d.statusText || '') + ' (' + (d.ok ? 'OK' : 'FAIL') + ')<br/>' +
+        '<strong>Response Time:</strong> ' + d.durationMs + ' ms | <strong>Content-Type:</strong> ' + escapeHtml(d.contentType) + '<br/>' +
+        '<strong>Page <title>:</strong> ' + escapeHtml(d.pageTitle || 'N/A') +
+        (d.error ? '<br/><strong style="color:#f87171;">Error:</strong> ' + escapeHtml(d.error) : '');
+
+      body.innerText = d.bodyPreview || '(Empty response body)';
+      box.scrollIntoView({ behavior: 'smooth' });
+    }
+
+    function closeDetail() {
+      document.getElementById('detailBox').style.display = 'none';
+    }
+
+    async function startLoop() {
+      await fetch('/api/start', { method: 'POST' });
+      setTimeout(refreshState, 500);
+    }
+
+    function stopLoop() {
+      fetch('/api/stop', { method: 'POST' }).then(refreshState);
+    }
+
+    async function runOnce() {
+      document.getElementById('liveBox').innerText = 'Live Progress: Starting
